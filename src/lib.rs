@@ -557,6 +557,9 @@ pub mod json {
 }
 
 #[cfg(test)]
+static SENDER_FIXTURE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
 pub struct SenderFixture {
     pub executable: std::path::PathBuf,
     argv: std::path::PathBuf,
@@ -567,12 +570,11 @@ pub struct SenderFixture {
 #[cfg(test)]
 impl SenderFixture {
     pub fn new() -> Self {
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("test clock")
-            .as_nanos();
+        // All test binaries include this module; a process-local sequence avoids
+        // collisions between tests that start concurrently on a coarse clock.
+        let sequence = SENDER_FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "telegram-notify-sender-{}-{nonce}",
+            "telegram-notify-sender-{}-{sequence}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).expect("sender fixture directory");
@@ -632,6 +634,32 @@ mod tests {
         let message = "first line\nsecond line";
         assert!(send_via_sender(&sender, message, 5));
         fixture.assert_received(message);
+    }
+
+    #[test]
+    fn sender_fixture_paths_are_unique_under_contention() {
+        let fixtures = std::thread::scope(|scope| {
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(16));
+            let mut handles = Vec::new();
+            for _ in 0..16 {
+                let barrier = std::sync::Arc::clone(&barrier);
+                handles.push(scope.spawn(move || {
+                    barrier.wait();
+                    SenderFixture::new()
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("fixture thread"))
+                .collect::<Vec<_>>()
+        });
+        let mut paths = fixtures
+            .iter()
+            .map(|fixture| fixture.dir.as_path())
+            .collect::<Vec<_>>();
+        paths.sort_unstable();
+        paths.dedup();
+        assert_eq!(paths.len(), fixtures.len());
     }
 
     #[test]
