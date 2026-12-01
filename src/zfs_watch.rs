@@ -26,6 +26,7 @@
 #[path = "lib.rs"]
 mod shared;
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -429,8 +430,38 @@ fn entry_ok(entry: Option<&Value>) -> bool {
 }
 
 fn send_telegram(text: &str) -> bool {
-    let sender = env_or("ZFS_WATCH_SENDER", "telegram-send");
-    match Command::new(sender).arg(text).status() {
+    send_telegram_via(&env_or("ZFS_WATCH_SENDER", "telegram-send"), text)
+}
+
+fn send_telegram_via(sender: &str, text: &str) -> bool {
+    let mut child = match Command::new(sender)
+        .arg("--stdin")
+        .stdin(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(exc) => {
+            eprintln!("zfs-watch: could not start telegram sender: {exc}");
+            return false;
+        }
+    };
+    match child.stdin.take() {
+        Some(mut stdin) => {
+            if let Err(exc) = stdin.write_all(text.as_bytes()) {
+                eprintln!("zfs-watch: could not write sender input: {exc}");
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+        None => {
+            eprintln!("zfs-watch: telegram sender stdin was not available");
+            let _ = child.kill();
+            let _ = child.wait();
+            return false;
+        }
+    }
+    match child.wait() {
         Ok(status) if status.success() => true,
         _ => {
             eprintln!("zfs-watch: telegram delivery failed for: {text}");
@@ -751,6 +782,15 @@ errors: No known data errors
         );
         assert!(scrub_key("garbage").is_none());
         assert!(scrub_key("Sun Oct 12 23:00:00 2026") > scrub_key("Sat Sep  5 01:35:33 2026"));
+    }
+
+    #[test]
+    fn telegram_sender_uses_stdin_not_argv() {
+        let fixture = shared::SenderFixture::new();
+        let sender = fixture.executable.to_string_lossy().into_owned();
+        let message = "zfs alert\nwith details";
+        assert!(send_telegram_via(&sender, message));
+        fixture.assert_received(message);
     }
 
     #[test]

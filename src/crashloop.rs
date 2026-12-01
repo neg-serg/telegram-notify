@@ -264,15 +264,45 @@ fn mirror_to_board(text: &str) {
 /// Deliver one alert; `true` only on an actual successful delivery.
 fn send_alert(text: &str) -> bool {
     mirror_to_board(text);
-    let sender = env_or("CRASHLOOP_SENDER", "telegram-send");
-    match Command::new(sender).arg(text).status() {
+    deliver_alert(&env_or("CRASHLOOP_SENDER", "telegram-send"), text)
+}
+
+fn deliver_alert(sender: &str, text: &str) -> bool {
+    let mut child = match Command::new(sender)
+        .arg("--stdin")
+        .stdin(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(exc) => {
+            eprintln!("crashloop: sender error: {exc}");
+            return false;
+        }
+    };
+    match child.stdin.take() {
+        Some(mut stdin) => {
+            if let Err(exc) = stdin.write_all(text.as_bytes()) {
+                eprintln!("crashloop: could not write sender input: {exc}");
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+        None => {
+            eprintln!("crashloop: sender stdin was not available");
+            let _ = child.kill();
+            let _ = child.wait();
+            return false;
+        }
+    }
+    match child.wait() {
         Ok(status) if status.success() => true,
         Ok(_) => {
             eprintln!("crashloop: could not deliver alert");
             false
         }
         Err(exc) => {
-            eprintln!("crashloop: sender error: {exc}");
+            eprintln!("crashloop: sender wait error: {exc}");
             false
         }
     }
@@ -399,6 +429,15 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("temp dir");
         dir
+    }
+
+    #[test]
+    fn alert_sender_uses_stdin_not_argv() {
+        let fixture = shared::SenderFixture::new();
+        let sender = fixture.executable.to_string_lossy().into_owned();
+        let message = "crashloop alert\nwith details";
+        assert!(deliver_alert(&sender, message));
+        fixture.assert_received(message);
     }
 
     #[test]

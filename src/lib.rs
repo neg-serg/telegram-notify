@@ -119,12 +119,12 @@ pub fn khal_date(iso: &str) -> String {
 
 /// Post one message through the shared curl sender.
 ///
-/// `sender` is an executable taking the message as its only argument (the
-/// repo's `telegram-send` wrapper, which owns the retry/proxy policy).
+/// `sender` is the repo's `telegram-send` wrapper, which owns the retry/proxy
+/// policy. `--stdin` keeps the message out of the sender's process arguments.
 pub fn send_via_sender(sender: &str, message: &str, timeout_seconds: u64) -> bool {
     let mut command = Command::new(sender);
-    command.arg(message);
-    run_with_timeout(command, timeout_seconds)
+    command.arg("--stdin");
+    run_with_timeout(command, message, timeout_seconds)
 }
 
 /// Post a message to the Bot API through curl, retrying like the Python
@@ -185,13 +185,29 @@ impl CurlPost<'_> {
     }
 }
 
-/// Run a command, giving up after `timeout_seconds`.
-fn run_with_timeout(mut command: Command, timeout_seconds: u64) -> bool {
-    command.stdout(Stdio::null()).stderr(Stdio::inherit());
+/// Run a command with input on stdin, giving up after `timeout_seconds`.
+fn run_with_timeout(mut command: Command, input: &str, timeout_seconds: u64) -> bool {
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_seconds);
     let Ok(mut child) = command.spawn() else {
         return false;
     };
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_seconds);
+    let write_result = match child.stdin.take() {
+        Some(mut stdin) => stdin.write_all(input.as_bytes()),
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return false;
+        }
+    };
+    if write_result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return false;
+    }
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return status.success(),
@@ -541,8 +557,82 @@ pub mod json {
 }
 
 #[cfg(test)]
+pub struct SenderFixture {
+    pub executable: std::path::PathBuf,
+    argv: std::path::PathBuf,
+    input: std::path::PathBuf,
+    dir: std::path::PathBuf,
+}
+
+#[cfg(test)]
+impl SenderFixture {
+    pub fn new() -> Self {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("test clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "telegram-notify-sender-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("sender fixture directory");
+        let executable = dir.join("sender");
+        let argv = dir.join("argv");
+        let input = dir.join("input");
+        std::fs::write(
+            &executable,
+            format!(
+                "#!/bin/sh\nprintf '%s' \"$*\" > '{}'\ncat > '{}'\n",
+                argv.display(),
+                input.display()
+            ),
+        )
+        .expect("sender fixture script");
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = std::fs::metadata(&executable)
+            .expect("sender fixture metadata")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&executable, permissions).expect("sender fixture permissions");
+        Self {
+            executable,
+            argv,
+            input,
+            dir,
+        }
+    }
+
+    pub fn assert_received(&self, message: &str) {
+        assert_eq!(
+            std::fs::read_to_string(&self.argv).expect("sender argv"),
+            "--stdin"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&self.input).expect("sender input"),
+            message
+        );
+    }
+}
+
+#[cfg(test)]
+impl Drop for SenderFixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sender_message_uses_stdin_not_argv() {
+        let fixture = SenderFixture::new();
+        let sender = fixture.executable.to_string_lossy().into_owned();
+        let message = "first line\nsecond line";
+        assert!(send_via_sender(&sender, message, 5));
+        fixture.assert_received(message);
+    }
 
     #[test]
     fn civil_dates_round_trip() {
