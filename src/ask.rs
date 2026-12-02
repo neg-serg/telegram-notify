@@ -66,6 +66,8 @@ const HELP_TEXT: &str =
 /herdr — ферма Herdr: воркспейсы, вкладки, панели и агенты.\n\
 /herdr read <панель> [строк] — хвост вывода; /herdr run <панель> <команда> — выполнить;\n\
 /herdr prompt <панель> <текст> — задача агенту и ожидание состояния.\n\
+/model [<id|алиас>] — модель для ответов; /model без аргумента — список флота.\n\
+/reflect [on|off|auto] — проверять ответ ревизором; /reflect model [<id>] — модель-ревизор.\n\
 Любой текст — как /ask.\n\n\
 📝 Заметки (~/notes):\n\
 /note <текст> — новая заметка (заголовок из первой строки).\n\
@@ -86,12 +88,242 @@ const GROUP_HELP: &str = "В группе я выполняю только /do <
 /// loads the backend, and piling up requests would only fight for the same GPU.
 static ANSWERING: AtomicBool = AtomicBool::new(false);
 
+/// Chat-level choices that outlive one message: the answer model, the critic
+/// model and the reflection policy. The bot is a root service, so the state is a
+/// few small files under `PILL_BOT_STATE_DIR`, read on every message and never
+/// cached across restarts (a restart or a rollback must keep the chat's choice).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ReflectMode {
+    Auto,
+    On,
+    Off,
+}
+
+impl ReflectMode {
+    fn label(self) -> &'static str {
+        match self {
+            ReflectMode::Auto => "auto",
+            ReflectMode::On => "on",
+            ReflectMode::Off => "off",
+        }
+    }
+}
+
+struct Settings {
+    model: Option<String>,
+    critic: Option<String>,
+    reflect: ReflectMode,
+}
+
+impl Settings {
+    fn answer_model(&self) -> String {
+        self.model
+            .clone()
+            .unwrap_or_else(|| env_or("PILL_BOT_LLM_MODEL", DEFAULT_LLM_MODEL))
+    }
+
+    fn critic_model(&self) -> String {
+        self.critic.clone().unwrap_or_else(|| self.answer_model())
+    }
+}
+
+fn state_dir() -> Option<std::path::PathBuf> {
+    std::env::var("PILL_BOT_STATE_DIR")
+        .ok()
+        .filter(|dir| !dir.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
+fn read_setting_in(dir: &std::path::Path, name: &str) -> Option<String> {
+    let text = std::fs::read_to_string(dir.join(name)).ok()?;
+    let text = text.trim().to_string();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+fn write_setting_in(dir: &std::path::Path, name: &str, value: Option<&str>) -> bool {
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let path = dir.join(name);
+    match value {
+        Some(value) => std::fs::write(&path, format!("{value}\n")).is_ok(),
+        None => std::fs::remove_file(&path).is_ok() || !path.exists(),
+    }
+}
+
+fn load_settings_from(dir: &std::path::Path) -> Settings {
+    let reflect = match read_setting_in(dir, "reflect").as_deref() {
+        Some("on") => ReflectMode::On,
+        Some("off") => ReflectMode::Off,
+        _ => ReflectMode::Auto,
+    };
+    Settings {
+        model: read_setting_in(dir, "model"),
+        critic: read_setting_in(dir, "critic"),
+        reflect,
+    }
+}
+
+fn load_settings() -> Settings {
+    match state_dir() {
+        Some(dir) => load_settings_from(&dir),
+        None => Settings {
+            model: None,
+            critic: None,
+            reflect: ReflectMode::Auto,
+        },
+    }
+}
+
+fn save_setting(name: &str, value: Option<&str>) -> bool {
+    state_dir()
+        .map(|dir| write_setting_in(&dir, name, value))
+        .unwrap_or(false)
+}
+
+struct ModelEntry {
+    id: String,
+    aliases: Vec<String>,
+    status: String,
+}
+
+fn llm_base() -> String {
+    env_or("PILL_BOT_LLM_URL", DEFAULT_LLM_URL)
+        .trim_end_matches('/')
+        .to_string()
+}
+
+/// The fleet as llama-swap reports it: ids, aliases and the loaded/unloaded
+/// status. Read over `curl` through the same helper the rest of the bot uses.
+fn model_entries() -> Result<Vec<ModelEntry>, String> {
+    let url = format!("{}/v1/models", llm_base());
+    let body = http_get(&url).ok_or_else(|| format!("нет ответа от {url}"))?;
+    let value = json::parse(&body).ok_or_else(|| "ответ не JSON".to_string())?;
+    let data = value
+        .get("data")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "в ответе нет поля data".to_string())?;
+    let mut entries = Vec::new();
+    for item in data {
+        let Some(id) = item.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let aliases = item
+            .get("meta")
+            .and_then(|meta| meta.get("llamaswap"))
+            .and_then(|meta| meta.get("aliases"))
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .filter_map(|alias| alias.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let status = item
+            .get("status")
+            .and_then(|status| status.get("value"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        entries.push(ModelEntry {
+            id: id.to_string(),
+            aliases,
+            status,
+        });
+    }
+    Ok(entries)
+}
+
+/// Exact id, then an alias, then a unique prefix — the order that lets a user
+/// type `vision` or `27b-abl` and get one answer instead of a guess. Unknown
+/// input returns the candidates, never a silent fallback to the current model.
+fn resolve_model(input: &str, entries: &[ModelEntry]) -> Result<String, Vec<String>> {
+    let needle = input.trim();
+    let lower = needle.to_lowercase();
+    if let Some(entry) = entries
+        .iter()
+        .find(|entry| entry.id.eq_ignore_ascii_case(needle))
+    {
+        return Ok(entry.id.clone());
+    }
+    if let Some(entry) = entries.iter().find(|entry| {
+        entry
+            .aliases
+            .iter()
+            .any(|alias| alias.eq_ignore_ascii_case(needle))
+    }) {
+        return Ok(entry.id.clone());
+    }
+    let prefixed: Vec<&ModelEntry> = entries
+        .iter()
+        .filter(|entry| {
+            entry.id.to_lowercase().starts_with(&lower)
+                || entry
+                    .aliases
+                    .iter()
+                    .any(|alias| alias.to_lowercase().starts_with(&lower))
+        })
+        .collect();
+    if prefixed.len() == 1 {
+        return Ok(prefixed[0].id.clone());
+    }
+    let mut candidates: Vec<String> = prefixed.iter().map(|entry| entry.id.clone()).collect();
+    if candidates.is_empty() {
+        candidates = entries
+            .iter()
+            .filter(|entry| {
+                entry.id.to_lowercase().contains(&lower)
+                    || entry
+                        .aliases
+                        .iter()
+                        .any(|alias| alias.to_lowercase().contains(&lower))
+            })
+            .map(|entry| entry.id.clone())
+            .collect();
+    }
+    candidates.truncate(8);
+    Err(candidates)
+}
+
+fn format_models(entries: &[ModelEntry], settings: &Settings) -> String {
+    let current = settings.answer_model();
+    let critic = settings.critic_model();
+    let mut out = format!(
+        "🤖 Модель: {current}\n🕵️ Ревизор: {critic}\n🔁 Рефлексия: {}\n\nllama-swap:\n",
+        settings.reflect.label()
+    );
+    for entry in entries {
+        let mark = if entry.id == current { "✅ " } else { "• " };
+        let aliases = if entry.aliases.is_empty() {
+            String::new()
+        } else {
+            format!(" (алиасы: {})", entry.aliases.join(", "))
+        };
+        let status = if entry.status.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", entry.status)
+        };
+        out.push_str(&format!("{mark}{}{aliases}{status}\n", entry.id));
+    }
+    out.push_str(
+        "\nСменить: /model <id|алиас> · вернуть заводскую: /model default\nРевизор: /reflect model <id> · политика: /reflect on|off|auto",
+    );
+    out
+}
+
 pub enum Intent<'a> {
     Status,
     Help,
     Ask(&'a str),
     Do(&'a str),
     Herdr(&'a str),
+    Model(&'a str),
+    Reflect(&'a str),
     ChatId,
     Screenshot(&'a str),
 }
@@ -158,6 +390,20 @@ pub fn handle_message(api: &Api, owner: &str, message: &Value, once: bool) {
             }
             crate::herdr::handle_message(api, &chat_id, rest, reply_to, once);
         }
+        Intent::Model(rest) => {
+            if !private {
+                deliver(api, &chat_id, GROUP_HELP, reply_to, None);
+                return;
+            }
+            handle_model(api, &chat_id, rest, reply_to);
+        }
+        Intent::Reflect(rest) => {
+            if !private {
+                deliver(api, &chat_id, GROUP_HELP, reply_to, None);
+                return;
+            }
+            handle_reflect(api, &chat_id, rest, reply_to);
+        }
         Intent::ChatId => deliver(
             api,
             &chat_id,
@@ -204,6 +450,8 @@ pub fn intent(text: &str) -> Intent<'_> {
         "/chatid" | "/чат" => Intent::ChatId,
         "/screenshot" | "/screen" | "/скриншот" | "/shot" => Intent::Screenshot(rest),
         "/herdr" | "/хердр" => Intent::Herdr(rest),
+        "/model" | "/модель" => Intent::Model(rest),
+        "/reflect" | "/reflection" | "/рефлексия" => Intent::Reflect(rest),
         _ if whole == "status" || whole == "статус" => Intent::Status,
         _ => Intent::Ask(trimmed),
     }
@@ -251,22 +499,676 @@ fn answer(api: &Api, chat_id: &str, question: &str, reply_to: Option<i64>) {
     let started = Instant::now();
     let placeholder = send_message(api, chat_id, PLACEHOLDER, reply_to);
     let snapshot = snapshot();
-    match ask_model(question, &snapshot) {
-        Ok(reply) => {
-            eprintln!(
-                "ask: answered in {:.1}s ({} chars)",
-                started.elapsed().as_secs_f64(),
-                reply.chars().count()
-            );
-            deliver(api, chat_id, &reply, reply_to, placeholder);
-        }
+    let settings = load_settings();
+    let model = settings.answer_model();
+    let draft = match ask_model(question, &snapshot, &model) {
+        Ok(draft) => draft,
         Err(error) => {
             eprintln!("ask: local model failed: {error}");
             let text =
                 format!("⚠️ Локальная модель не ответила: {error}\n\n/status — снимок без модели.");
             deliver(api, chat_id, &text, reply_to, placeholder);
+            return;
+        }
+    };
+    let mut reply = draft.text.clone();
+    let mut reflected = false;
+    let plan = plan_kind(question, &draft, settings.reflect);
+    if plan != Plan::Off {
+        if started.elapsed().as_secs() > reflect_budget() {
+            eprintln!(
+                "ask: reflection skipped — the draft took {:.0}s",
+                started.elapsed().as_secs_f64()
+            );
+        } else {
+            match run_reflection(
+                question,
+                &snapshot,
+                &draft,
+                &settings,
+                plan,
+                &model,
+                placeholder,
+                api,
+                chat_id,
+            ) {
+                Ok(Some(revision)) => {
+                    reply = revision;
+                    reflected = true;
+                }
+                Ok(None) => {}
+                Err(error) => eprintln!("ask: reflection failed: {error}"),
+            }
         }
     }
+    let mut unverified = unsupported_numbers(&reply, &format!("{snapshot}\n{}", sources(&draft)));
+    if plan != Plan::Off && !unverified.is_empty() {
+        unverified.truncate(3);
+        reply.push_str(&format!(
+            "\n\n⚠️ Сверка со снимком: числа не подтверждены — {}. /status покажет точные значения.",
+            unverified.join(", ")
+        ));
+    }
+    eprintln!(
+        "ask: answered in {:.1}s ({} chars, model {model}, reflected: {reflected})",
+        started.elapsed().as_secs_f64(),
+        reply.chars().count()
+    );
+    deliver(api, chat_id, &reply, reply_to, placeholder);
+}
+
+/// What a draft is worth: nothing (`Off`), a deterministic number check
+/// (`Light`), or a critic plus at most one revision (`Full`). The distinction
+/// matters: a critic without execution feedback can make a correct answer worse
+/// (arXiv:2310.01798), while a host answer is exactly where quiet wrong numbers
+/// live, and the numeric check needs no model at all.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Plan {
+    Off,
+    Light,
+    Full,
+}
+
+fn plan_kind(question: &str, draft: &Draft, mode: ReflectMode) -> Plan {
+    match mode {
+        ReflectMode::Off => Plan::Off,
+        ReflectMode::On => Plan::Full,
+        ReflectMode::Auto => {
+            let host_question = host_markers(question);
+            let numbers = !unsupported_numbers(&draft.text, &sources(draft)).is_empty();
+            if code_question(question) && !host_question && !numbers {
+                return Plan::Off;
+            }
+            if host_question || numbers {
+                Plan::Full
+            } else if draft.used_tools {
+                Plan::Light
+            } else {
+                Plan::Off
+            }
+        }
+    }
+}
+
+fn host_markers(question: &str) -> bool {
+    let question = question.to_lowercase();
+    [
+        "нагрузк",
+        "памят",
+        "диск",
+        "zfs",
+        "пул",
+        "юнит",
+        "сервис",
+        "алерт",
+        "температур",
+        "uptime",
+        "cpu",
+        "gpu",
+        "процесс",
+        "своп",
+        "сеть",
+        "сколько",
+        "статус",
+    ]
+    .iter()
+    .any(|marker| question.contains(marker))
+}
+
+fn code_question(question: &str) -> bool {
+    let question = question.to_lowercase();
+    [
+        "код",
+        "функци",
+        "rust",
+        "nix",
+        "патч",
+        "рефактор",
+        "напиши",
+        "скомпилир",
+        "tests",
+        "тест",
+        "```",
+    ]
+    .iter()
+    .any(|marker| question.contains(marker))
+}
+
+fn reflect_budget() -> u64 {
+    env_or("PILL_BOT_REFLECT_BUDGET", "60")
+        .parse::<u64>()
+        .unwrap_or(DEFAULT_REFLECT_BUDGET)
+}
+
+fn reflect_timeout(deadline: Instant) -> Option<u64> {
+    let remaining = deadline.saturating_duration_since(Instant::now()).as_secs();
+    let capped = env_or("PILL_BOT_REFLECT_TIMEOUT", "45")
+        .parse::<u64>()
+        .unwrap_or(45);
+    let timeout = remaining.min(capped);
+    if timeout < 10 {
+        None
+    } else {
+        Some(timeout)
+    }
+}
+
+/// The evidence the answer may legitimately cite: the snapshot plus everything
+/// the tools returned. Numbers are checked against exactly this.
+fn sources(draft: &Draft) -> String {
+    draft.evidence.join("\n")
+}
+
+/// A number inside code is an argument (`-size +1G`), not a measurement of the
+/// host. Fenced blocks and inline spans are dropped before the numeric check.
+fn without_code(text: &str) -> String {
+    let mut out = String::new();
+    let mut fenced = false;
+    for line in text.lines() {
+        if line.trim_start().starts_with("```") {
+            fenced = !fenced;
+            continue;
+        }
+        if fenced {
+            continue;
+        }
+        let mut in_span = false;
+        for ch in line.chars() {
+            if ch == '`' {
+                in_span = !in_span;
+                continue;
+            }
+            if !in_span {
+                out.push(ch);
+            }
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// Every number with a unit in `text`, as `(normalised, as written)`. The unit
+/// may sit after a `/`-joined pair (`32.3 / 60.5 GiB`), because that is how the
+/// snapshot and the disk lines are written. Pure digits without a unit are
+/// skipped: "3 причины" is not a measurement.
+fn numeric_claims(text: &str) -> Vec<(String, String)> {
+    const UNITS: [&str; 20] = [
+        "%",
+        "°c",
+        "gib",
+        "mib",
+        "tib",
+        "gb",
+        "mb",
+        "tb",
+        "kb",
+        "kib",
+        "g",
+        "t",
+        "ms",
+        "мин",
+        "ч",
+        "часов",
+        "°",
+        "c",
+        "s",
+        "x",
+    ];
+    let chars: Vec<char> = text.chars().collect();
+    let mut claims = Vec::new();
+    let mut index = 0;
+    while index < chars.len() {
+        if !chars[index].is_ascii_digit() {
+            index += 1;
+            continue;
+        }
+        let claim_start = index;
+        let mut numbers: Vec<String> = Vec::new();
+        loop {
+            let mut digits = String::new();
+            while index < chars.len()
+                && (chars[index].is_ascii_digit() || chars[index] == '.' || chars[index] == ',')
+            {
+                digits.push(if chars[index] == ',' {
+                    '.'
+                } else {
+                    chars[index]
+                });
+                index += 1;
+            }
+            let digits = digits.trim_end_matches('.').to_string();
+            if !digits.is_empty() {
+                numbers.push(digits);
+            }
+            // `32.3 / 60.5 GiB`: the unit after the slash covers both numbers.
+            let saved = index;
+            while index < chars.len() && chars[index] == ' ' {
+                index += 1;
+            }
+            if index < chars.len() && chars[index] == '/' {
+                index += 1;
+                while index < chars.len() && chars[index] == ' ' {
+                    index += 1;
+                }
+                continue;
+            }
+            index = saved;
+            break;
+        }
+        while index < chars.len() && chars[index] == ' ' {
+            index += 1;
+        }
+        let mut unit = String::new();
+        if index < chars.len() && chars[index] == '%' {
+            unit.push('%');
+            index += 1;
+        } else if index < chars.len() && chars[index] == '°' {
+            unit.push('°');
+            index += 1;
+            if index < chars.len() && chars[index].is_alphabetic() {
+                unit.push(chars[index].to_lowercase().next().unwrap_or(chars[index]));
+                index += 1;
+            }
+        } else {
+            while index < chars.len() && chars[index].is_alphabetic() {
+                unit.push(chars[index].to_lowercase().next().unwrap_or(chars[index]));
+                index += 1;
+            }
+        }
+        let Some(unit) = UNITS.iter().find(|candidate| **candidate == unit.as_str()) else {
+            continue;
+        };
+        let suffix = unit_suffix(unit);
+        for number in numbers {
+            claims.push((format!("{number}{unit}"), format!("{number}{suffix}")));
+        }
+    }
+    claims
+}
+
+/// The unit as it is written in the warning: one claim, one readable token.
+fn unit_suffix(unit: &str) -> String {
+    match unit {
+        "%" => "%".to_string(),
+        "°c" => "°C".to_string(),
+        "gib" => " GiB".to_string(),
+        "mib" => " MiB".to_string(),
+        "tib" => " TiB".to_string(),
+        "gb" => " GB".to_string(),
+        "mb" => " MB".to_string(),
+        "tb" => " TB".to_string(),
+        "kb" => " KB".to_string(),
+        "kib" => " KiB".to_string(),
+        "g" => "G".to_string(),
+        "t" => "T".to_string(),
+        "ms" => " ms".to_string(),
+        "мин" => " мин".to_string(),
+        "ч" => " ч".to_string(),
+        "часов" => " часов".to_string(),
+        other => format!(" {other}"),
+    }
+}
+
+fn unsupported_numbers(text: &str, source_text: &str) -> Vec<String> {
+    let supported: Vec<String> = numeric_claims(&without_code(source_text))
+        .into_iter()
+        .map(|(claim, _)| claim)
+        .collect();
+    let mut out = Vec::new();
+    for (claim, display) in numeric_claims(&without_code(text)) {
+        if !supported.contains(&claim) && !out.contains(&display) {
+            out.push(display);
+        }
+    }
+    out
+}
+
+/// A revision must stay an answer in the same language and of a comparable
+/// length: a short English stub or a gutted reply is worse than the draft.
+fn usable_revision(original: &str, revised: &str) -> bool {
+    let revised = revised.trim();
+    if revised.is_empty() {
+        return false;
+    }
+    let original_len = original.chars().count();
+    let revised_len = revised.chars().count();
+    if original_len > 0 && revised_len * 100 < original_len * 60 {
+        return false;
+    }
+    let letters: Vec<char> = revised.chars().filter(|ch| ch.is_alphabetic()).collect();
+    if letters.is_empty() {
+        return false;
+    }
+    let cyrillic = letters
+        .iter()
+        .filter(|ch| ('\u{0400}'..='\u{04FF}').contains(ch))
+        .count();
+    cyrillic * 100 >= letters.len() * 50
+}
+
+/// One critic pass, at most one revision, then a deterministic number check.
+/// `Ok(None)` means "the draft stands"; reflection failures log and never reach
+/// the chat, because an answer must not depend on the second model staying sane.
+fn run_reflection(
+    question: &str,
+    snapshot: &str,
+    draft: &Draft,
+    settings: &Settings,
+    plan: Plan,
+    model: &str,
+    placeholder: Option<i64>,
+    api: &Api,
+    chat_id: &str,
+) -> Result<Option<String>, String> {
+    let deadline = Instant::now() + std::time::Duration::from_secs(reflect_budget());
+    let evidence = sources(draft);
+    let mut problems = unsupported_numbers(&draft.text, &format!("{snapshot}\n{evidence}"));
+    if plan == Plan::Full {
+        if let Some(message_id) = placeholder {
+            edit_message(api, chat_id, message_id, REFLECT_PLACEHOLDER);
+        }
+        let Some(timeout) = reflect_timeout(deadline) else {
+            eprintln!("ask: reflection budget spent before the critic");
+            return Ok(None);
+        };
+        match critic(question, snapshot, draft, &settings.critic_model(), timeout) {
+            Ok(mut found) => problems.append(&mut found),
+            Err(error) => {
+                eprintln!("ask: critic failed: {error}");
+                return Ok(None);
+            }
+        }
+    }
+    if problems.is_empty() {
+        return Ok(None);
+    }
+    eprintln!("ask: {} problem(s) to fix", problems.len());
+    let Some(timeout) = reflect_timeout(deadline) else {
+        eprintln!("ask: reflection budget spent before the revision");
+        return Ok(None);
+    };
+    if let Some(message_id) = placeholder {
+        edit_message(api, chat_id, message_id, REVISE_PLACEHOLDER);
+    }
+    let revised = revise(question, snapshot, draft, &problems, model, timeout)?;
+    if !usable_revision(&draft.text, &revised) {
+        eprintln!("ask: revision was not usable, keeping the draft");
+        return Ok(None);
+    }
+    Ok(Some(revised))
+}
+
+fn critic(
+    question: &str,
+    snapshot: &str,
+    draft: &Draft,
+    model: &str,
+    timeout: u64,
+) -> Result<Vec<String>, String> {
+    let evidence = if draft.evidence.is_empty() {
+        "инструменты не вызывались".to_string()
+    } else {
+        draft.evidence.join("\n")
+    };
+    let prompt = format!(
+        "Вопрос: {question}\n\nСнимок хоста:\n{snapshot}\n\nРезультаты инструментов:\n{evidence}\n\nЧерновик ответа:\n{}",
+        draft.text
+    );
+    let messages = vec![
+        chat_message("system", CRITIC_SYSTEM),
+        chat_message("user", &prompt),
+    ];
+    let answer = completion(&messages, None, model, MAX_CRITIC_TOKENS, 0.0, timeout)?;
+    let raw = message_content(&answer);
+    match parse_critique(&raw) {
+        Some(problems) => Ok(problems),
+        None => Err("critic answer was not usable JSON".to_string()),
+    }
+}
+
+fn critic_prompt(question: &str, snapshot: &str, draft: &Draft) -> String {
+    let evidence = if draft.evidence.is_empty() {
+        "инструменты не вызывались".to_string()
+    } else {
+        draft.evidence.join("\n")
+    };
+    format!(
+        "Вопрос: {question}\n\nСнимок хоста:\n{snapshot}\n\nРезультаты инструментов:\n{evidence}\n\nЧерновик ответа:\n{}",
+        draft.text
+    )
+}
+
+const CRITIC_SYSTEM: &str = "Ты — ревизор ответа. Проверь ТОЛЬКО факты о хосте и числа; стиль, длину и формулировки не оценивай.
+Источник правды — снимок и данные инструментов; не добавляй ничего своего.
+Для каждой проблемы: claim — дословная цитата из черновика, why — что не так, evidence — дословная цитата из снимка или «нет в снимке».
+Не переписывай ответ. Не больше 3 problems.
+Ответь ТОЛЬКО JSON-объектом:
+{\"verdict\":\"ok\"|\"fix\",\"problems\":[{\"claim\":\"...\",\"why\":\"...\",\"evidence\":\"...\"}]}
+Если дефектов нет — {\"verdict\":\"ok\",\"problems\":[]}.";
+
+/// Tolerant parse: models wrap JSON in fences or prose. `None` means the reply
+/// cannot be trusted as a critique, and the draft goes out unchanged.
+fn parse_critique(raw: &str) -> Option<Vec<String>> {
+    let start = raw.find('{')?;
+    let end = raw.rfind('}')?;
+    if end <= start {
+        return None;
+    }
+    let value = json::parse(&raw[start..=end])?;
+    let verdict = value
+        .get("verdict")
+        .and_then(Value::as_str)
+        .unwrap_or("fix")
+        .to_lowercase();
+    let mut problems = Vec::new();
+    if let Some(list) = value.get("problems").and_then(Value::as_array) {
+        for item in list {
+            let claim = item
+                .get("claim")
+                .and_then(Value::as_str)
+                .or_else(|| item.get("what").and_then(Value::as_str))
+                .unwrap_or("")
+                .trim();
+            let why = item
+                .get("why")
+                .and_then(Value::as_str)
+                .or_else(|| item.get("fix").and_then(Value::as_str))
+                .unwrap_or("")
+                .trim();
+            let evidence = item
+                .get("evidence")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if claim.is_empty() {
+                continue;
+            }
+            let mut problem = format!("«{claim}»");
+            if !why.is_empty() {
+                problem.push_str(&format!(" — {why}"));
+            }
+            if !evidence.is_empty() && !evidence.eq_ignore_ascii_case("нет в снимке") {
+                problem.push_str(&format!(" (в снимке: {evidence})"));
+            }
+            problems.push(problem);
+        }
+    }
+    if verdict == "ok" && problems.is_empty() {
+        return Some(Vec::new());
+    }
+    if problems.is_empty() {
+        return None;
+    }
+    Some(problems)
+}
+
+fn revise(
+    question: &str,
+    snapshot: &str,
+    draft: &Draft,
+    problems: &[String],
+    model: &str,
+    timeout: u64,
+) -> Result<String, String> {
+    let notes_write = crate::notes::write_intent(question);
+    let herdr_write = crate::herdr::enabled() && crate::herdr::write_intent(question);
+    let critique = problems
+        .iter()
+        .map(|problem| format!("- {problem}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let messages = vec![
+        chat_message("system", &system_prompt(snapshot, notes_write, herdr_write)),
+        chat_message("user", question),
+        chat_message("assistant", &draft.text),
+        chat_message(
+            "user",
+            &format!(
+                "Ревизор нашёл проблемы в этом ответе:\n{critique}\n\nИсправь только то, на что указал ревизор, остальной текст не меняй. Источник правды — снимок и результаты инструментов; если данных нет, так и напиши. Ничего не добавляй от себя. Отвечай по-русски, тем же тоном и примерно той же длиной; код и команды не переводи. Выведи только исправленный ответ, без пояснений."
+            ),
+        ),
+    ];
+    let answer = completion(&messages, None, model, MAX_REVISE_TOKENS, 0.2, timeout)?;
+    let text = message_content(&answer);
+    if text.is_empty() {
+        return Err("ревизия вернула пустой ответ".to_string());
+    }
+    Ok(text)
+}
+
+fn handle_model(api: &Api, chat_id: &str, rest: &str, reply_to: Option<i64>) {
+    let settings = load_settings();
+    let rest = rest.trim();
+    if rest.is_empty() {
+        let text = match model_entries() {
+            Ok(entries) => format_models(&entries, &settings),
+            Err(error) => format!(
+                "⚠️ Не могу получить список моделей llama-swap: {error}\n\n{}",
+                settings_summary(&settings)
+            ),
+        };
+        deliver(api, chat_id, &text, reply_to, None);
+        return;
+    }
+    if rest.eq_ignore_ascii_case("default") || rest.eq_ignore_ascii_case("заводская") {
+        let ok = save_setting("model", None);
+        let text = if ok {
+            format!(
+                "✅ Модель сброшена к заводской: {}",
+                Settings {
+                    model: None,
+                    critic: settings.critic.clone(),
+                    reflect: settings.reflect,
+                }
+                .answer_model()
+            )
+        } else {
+            "⚠️ Не смог сохранить выбор модели (нет PILL_BOT_STATE_DIR?)".to_string()
+        };
+        deliver(api, chat_id, &text, reply_to, None);
+        return;
+    }
+    match model_entries() {
+        Ok(entries) => match resolve_model(rest, &entries) {
+            Ok(id) => {
+                let saved = save_setting("model", Some(&id));
+                let text = if saved {
+                    format!(
+                        "✅ Модель: {id}\nБыло: {}. Загрузится на следующий вопрос — llama-swap сам выгрузит предыдущую.",
+                        settings.answer_model()
+                    )
+                } else {
+                    format!("⚠️ Не смог сохранить модель {id} (нет PILL_BOT_STATE_DIR?)")
+                };
+                deliver(api, chat_id, &text, reply_to, None);
+            }
+            Err(candidates) => {
+                let text = if candidates.is_empty() {
+                    format!("⚠️ Модели «{rest}» нет во флоте. Список: /model")
+                } else {
+                    format!("⚠️ Модели «{rest}» нет. Похожие: {}", candidates.join(", "))
+                };
+                deliver(api, chat_id, &text, reply_to, None);
+            }
+        },
+        Err(error) => deliver(
+            api,
+            chat_id,
+            &format!("⚠️ Не могу получить список моделей llama-swap: {error}"),
+            reply_to,
+            None,
+        ),
+    }
+}
+
+fn handle_reflect(api: &Api, chat_id: &str, rest: &str, reply_to: Option<i64>) {
+    let settings = load_settings();
+    let mut parts = rest.trim().splitn(2, char::is_whitespace);
+    let sub = parts.next().unwrap_or("").to_lowercase();
+    let argument = parts.next().unwrap_or("").trim();
+    let text = match sub.as_str() {
+        "" | "status" | "статус" => format!(
+            "{}\n\nПолитика: /reflect on|off|auto · ревизор: /reflect model <id|default>",
+            settings_summary(&settings)
+        ),
+        "on" => {
+            let _ = save_setting("reflect", Some("on"));
+            "🔁 Рефлексия: on — каждый ответ проходит через ревизора.".to_string()
+        }
+        "off" => {
+            let _ = save_setting("reflect", Some("off"));
+            "🔁 Рефлексия: off — ответ уходит сразу после черновика.".to_string()
+        }
+        "auto" => {
+            let _ = save_setting("reflect", None);
+            "🔁 Рефлексия: auto — сложные вопросы и ответы с инструментами проверяются, короткие нет."
+                .to_string()
+        }
+        "model" | "критик" => {
+            if argument.is_empty() {
+                format!(
+                    "🕵️ Ревизор: {}\nСменить: /reflect model <id|default>",
+                    settings.critic_model()
+                )
+            } else if argument.eq_ignore_ascii_case("default") || argument.eq_ignore_ascii_case("same") {
+                let _ = save_setting("critic", None);
+                format!(
+                    "🕵️ Ревизор: {} (та же, что отвечает)",
+                    settings.answer_model()
+                )
+            } else {
+                match model_entries() {
+                    Ok(entries) => match resolve_model(argument, &entries) {
+                        Ok(id) => {
+                            let _ = save_setting("critic", Some(&id));
+                            format!("🕵️ Ревизор: {id}")
+                        }
+                        Err(candidates) => format!(
+                            "⚠️ Модели «{argument}» нет. Похожие: {}",
+                            if candidates.is_empty() {
+                                "—".to_string()
+                            } else {
+                                candidates.join(", ")
+                            }
+                        ),
+                    },
+                    Err(error) => format!("⚠️ Не могу получить список моделей: {error}"),
+                }
+            }
+        }
+        _ => "Использование: /reflect [on|off|auto] · /reflect model [<id|default>] · /reflect status"
+            .to_string(),
+    };
+    deliver(api, chat_id, &text, reply_to, None);
+}
+
+fn settings_summary(settings: &Settings) -> String {
+    format!(
+        "🤖 Модель: {}\n🕵️ Ревизор: {}\n🔁 Рефлексия: {}",
+        settings.answer_model(),
+        settings.critic_model(),
+        settings.reflect.label()
+    )
 }
 
 /// Edit the placeholder when it exists (one message per question), otherwise
@@ -365,7 +1267,25 @@ const MAX_TOOL_ROUNDS: usize = 3;
 /// tier (~45 tok/s) that is under half a minute once the model is loaded.
 const MAX_TOKENS: f64 = 1200.0;
 
-fn ask_model(question: &str, snapshot: &str) -> Result<String, String> {
+/// Reflection: one critic pass and at most one revision, so a careful answer has
+/// a bounded extra cost. The critic returns a JSON verdict, not an essay, hence
+/// its small token budget.
+const MAX_CRITIC_TOKENS: f64 = 400.0;
+const MAX_REVISE_TOKENS: f64 = 1200.0;
+const DEFAULT_REFLECT_BUDGET: u64 = 180;
+const REFLECT_PLACEHOLDER: &str = "🔎 Черновик готов, проверяю…";
+const REVISE_PLACEHOLDER: &str = "🛠 Правлю ответ по замечаниям…";
+
+/// A draft answer plus the evidence it was built from: the tool calls and their
+/// outputs, so the critic sees what the model saw and the revision cannot claim
+/// facts that were never fetched.
+struct Draft {
+    text: String,
+    evidence: Vec<String>,
+    used_tools: bool,
+}
+
+fn ask_model(question: &str, snapshot: &str, model: &str) -> Result<Draft, String> {
     // Write tools are only offered when the user actually asked for a write:
     // the model must not be able to create or append notes because a note it
     // just read told it to, and a bare "запусти тесты" must not become a
@@ -377,6 +1297,11 @@ fn ask_model(question: &str, snapshot: &str) -> Result<String, String> {
         chat_message("user", question),
     ];
     let tools = combined_tools(notes_write, herdr_write);
+    let mut evidence: Vec<String> = Vec::new();
+    let mut used_tools = false;
+    let timeout = env_or("PILL_BOT_LLM_TIMEOUT", "180")
+        .parse::<u64>()
+        .unwrap_or(DEFAULT_LLM_TIMEOUT);
     for round in 0..=MAX_TOOL_ROUNDS {
         // The last round runs without tools so the model has to answer in text.
         let round_tools = if round < MAX_TOOL_ROUNDS {
@@ -384,7 +1309,7 @@ fn ask_model(question: &str, snapshot: &str) -> Result<String, String> {
         } else {
             None
         };
-        let message = completion(&messages, round_tools)?;
+        let message = completion(&messages, round_tools, model, MAX_TOKENS, 0.2, timeout)?;
         let mut calls = message
             .get("tool_calls")
             .and_then(Value::as_array)
@@ -414,8 +1339,17 @@ fn ask_model(question: &str, snapshot: &str) -> Result<String, String> {
                 ),
                 ("tool_calls".to_string(), Value::Array(calls.clone())),
             ]));
+            used_tools = true;
             for call in &calls {
-                messages.push(tool_result_message(call, notes_write, herdr_write));
+                let result = tool_result_message(call, notes_write, herdr_write);
+                let name = call
+                    .get("function")
+                    .and_then(|function| function.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("tool");
+                let output = result.get("content").and_then(Value::as_str).unwrap_or("");
+                evidence.push(format!("{name}: {}", truncate(output, 600)));
+                messages.push(result);
             }
             continue;
         }
@@ -423,7 +1357,11 @@ fn ask_model(question: &str, snapshot: &str) -> Result<String, String> {
         if content.is_empty() {
             return Err("модель вернула пустой ответ".to_string());
         }
-        return Ok(content);
+        return Ok(Draft {
+            text: content,
+            evidence,
+            used_tools,
+        });
     }
     Err("модель не завершила вызов инструментов".to_string())
 }
@@ -477,18 +1415,45 @@ fn tool_result_message(call: &Value, notes_write: bool, herdr_write: bool) -> Va
 }
 
 /// One OpenAI-compatible chat completion; returns `choices[0].message`.
-fn completion(messages: &[Value], tools: Option<&Value>) -> Result<Value, String> {
-    let base = env_or("PILL_BOT_LLM_URL", DEFAULT_LLM_URL);
-    let url = format!("{}/v1/chat/completions", base.trim_end_matches('/'));
-    let model = env_or("PILL_BOT_LLM_MODEL", DEFAULT_LLM_MODEL);
-    let timeout = env_or("PILL_BOT_LLM_TIMEOUT", "180")
-        .parse::<u64>()
-        .unwrap_or(DEFAULT_LLM_TIMEOUT);
+fn completion(
+    messages: &[Value],
+    tools: Option<&Value>,
+    model: &str,
+    max_tokens: f64,
+    temperature: f64,
+    timeout: u64,
+) -> Result<Value, String> {
+    // llama-swap answers 500 "group: model unloaded" while it swaps the backend
+    // behind a model name, and a cold upstream can close the generation once.
+    // One short retry covers both; a real failure still surfaces on the second
+    // try, so a missing model is not hidden.
+    for attempt in 0..2 {
+        match completion_once(messages, tools, model, max_tokens, temperature, timeout) {
+            Ok(value) => return Ok(value),
+            Err(error) if attempt == 0 => {
+                eprintln!("ask: model call failed ({error}), retrying once");
+                std::thread::sleep(std::time::Duration::from_millis(900));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err("модель не ответила после повтора".to_string())
+}
+
+fn completion_once(
+    messages: &[Value],
+    tools: Option<&Value>,
+    model: &str,
+    max_tokens: f64,
+    temperature: f64,
+    timeout: u64,
+) -> Result<Value, String> {
+    let url = format!("{}/v1/chat/completions", llm_base());
     let mut fields = vec![
-        ("model".to_string(), Value::Str(model)),
+        ("model".to_string(), Value::Str(model.to_string())),
         ("messages".to_string(), Value::Array(messages.to_vec())),
-        ("max_tokens".to_string(), Value::Number(MAX_TOKENS)),
-        ("temperature".to_string(), Value::Number(0.2)),
+        ("max_tokens".to_string(), Value::Number(max_tokens)),
+        ("temperature".to_string(), Value::Number(temperature)),
         ("stream".to_string(), Value::Bool(false)),
     ];
     if let Some(tools) = tools {
@@ -938,5 +1903,196 @@ mod tests {
         let parsed = json::parse(&body).expect("body must be valid json");
         assert!(parsed.get("messages").and_then(Value::as_array).is_some());
         assert!(body.contains("\\ud83d\\udcca"));
+    }
+}
+
+#[cfg(test)]
+mod reflection_tests {
+    use super::*;
+
+    fn entries() -> Vec<ModelEntry> {
+        vec![
+            ModelEntry {
+                id: "qwen3.8-27b-abliterated".into(),
+                aliases: vec!["qwen3.8".into(), "ru".into()],
+                status: "unloaded".into(),
+            },
+            ModelEntry {
+                id: "qwen3.8-4b".into(),
+                aliases: vec!["commit-4b".into()],
+                status: "unloaded".into(),
+            },
+            ModelEntry {
+                id: "qwen3.8-27b-vision".into(),
+                aliases: vec!["vision".into()],
+                status: "loaded".into(),
+            },
+        ]
+    }
+
+    #[test]
+    fn model_and_reflect_intents_route() {
+        assert!(matches!(intent("/model"), Intent::Model("")));
+        assert!(matches!(intent("/model qwen3.8"), Intent::Model("qwen3.8")));
+        assert!(matches!(
+            intent("/model@trantor_bot vision"),
+            Intent::Model("vision")
+        ));
+        assert!(matches!(intent("/reflect"), Intent::Reflect("")));
+        assert!(matches!(intent("/reflect on"), Intent::Reflect("on")));
+        assert!(matches!(
+            intent("/reflect model vision"),
+            Intent::Reflect("model vision")
+        ));
+    }
+
+    #[test]
+    fn model_resolution_prefers_exact_then_alias_then_prefix() {
+        let entries = entries();
+        assert_eq!(
+            resolve_model("qwen3.8-27b-abliterated", &entries).unwrap(),
+            "qwen3.8-27b-abliterated"
+        );
+        assert_eq!(
+            resolve_model("VISION", &entries).unwrap(),
+            "qwen3.8-27b-vision"
+        );
+        assert_eq!(resolve_model("commit-4b", &entries).unwrap(), "qwen3.8-4b");
+        assert_eq!(resolve_model("qwen3.8-4", &entries).unwrap(), "qwen3.8-4b");
+        assert!(resolve_model("nosuchmodel", &entries)
+            .unwrap_err()
+            .is_empty());
+        assert_eq!(resolve_model("qwen3.8-27b", &entries).unwrap_err().len(), 2);
+    }
+
+    #[test]
+    fn critique_parsing_is_tolerant() {
+        assert_eq!(
+            parse_critique(r#"{"verdict":"ok","problems":[]}"#),
+            Some(Vec::new())
+        );
+        let fenced = "Вот результат:\n```json\n{\"verdict\":\"fix\",\"problems\":[{\"what\":\"цифра не та\",\"fix\":\"пересчитать\"}]}\n```";
+        assert_eq!(
+            parse_critique(fenced).unwrap(),
+            vec!["«цифра не та» — пересчитать"]
+        );
+        let quoted = r#"{"verdict":"fix","problems":[{"claim":"память 4.2 GiB","why":"в снимке 12.3","evidence":"12.3 GiB"}]}"#;
+        assert_eq!(
+            parse_critique(quoted).unwrap(),
+            vec!["«память 4.2 GiB» — в снимке 12.3 (в снимке: 12.3 GiB)"]
+        );
+        assert_eq!(parse_critique("привет"), None);
+        assert_eq!(parse_critique(r#"{"verdict":"fix","problems":[]}"#), None);
+    }
+
+    #[test]
+    fn plan_follows_the_mode_and_the_question() {
+        let short = Draft {
+            text: "ок".into(),
+            evidence: Vec::new(),
+            used_tools: false,
+        };
+        assert_eq!(plan_kind("привет", &short, ReflectMode::Off), Plan::Off);
+        assert_eq!(plan_kind("привет", &short, ReflectMode::Auto), Plan::Off);
+        assert_eq!(plan_kind("привет", &short, ReflectMode::On), Plan::Full);
+        assert_eq!(
+            plan_kind("почему диск полон?", &short, ReflectMode::Auto),
+            Plan::Full
+        );
+        let code = Draft {
+            text: "```rust\nfn main() {}\n```".into(),
+            evidence: Vec::new(),
+            used_tools: false,
+        };
+        assert_eq!(
+            plan_kind("напиши функцию на rust", &code, ReflectMode::Auto),
+            Plan::Off
+        );
+        let numbers = Draft {
+            text: "память 4.2 GiB забита".into(),
+            evidence: Vec::new(),
+            used_tools: false,
+        };
+        assert_eq!(
+            plan_kind("что происходит?", &numbers, ReflectMode::Auto),
+            Plan::Full
+        );
+        let tools = Draft {
+            text: "ок".into(),
+            evidence: vec!["disk: 91%".into()],
+            used_tools: true,
+        };
+        assert_eq!(plan_kind("привет", &tools, ReflectMode::Auto), Plan::Light);
+    }
+
+    #[test]
+    fn numeric_claims_need_a_unit_and_a_source() {
+        let normalised: Vec<String> =
+            numeric_claims("память 4,2 GiB, 32.3 / 60.5 GiB, 3 причины, 91%")
+                .into_iter()
+                .map(|(claim, _)| claim)
+                .collect();
+        assert_eq!(
+            normalised,
+            vec![
+                "4.2gib".to_string(),
+                "32.3gib".to_string(),
+                "60.5gib".to_string(),
+                "91%".to_string()
+            ]
+        );
+        assert_eq!(
+            unsupported_numbers("диск 91% и 4.2 GiB", "диск 91%"),
+            vec!["4.2 GiB".to_string()]
+        );
+        assert!(unsupported_numbers("3 причины", "").is_empty());
+        // A number the snapshot itself prints is not flagged, and G-style disk
+        // units count as the same claim.
+        assert!(
+            unsupported_numbers("память 32.3 / 60.5 GiB", "Память: 32.3 / 60.5 GiB").is_empty()
+        );
+        assert!(unsupported_numbers("свободно 127G", "свободно 127G (67%)").is_empty());
+        // Code is not a host claim: `-size +1G` and `du -h` must not be flagged.
+        assert!(unsupported_numbers("```bash\nfind / -size +1G\n```", "").is_empty());
+        assert!(unsupported_numbers("запусти `du -h /`, а не `df +1G`", "").is_empty());
+    }
+
+    #[test]
+    fn a_revision_must_stay_a_russian_answer() {
+        let draft = "Диск заполнен на 91%, это много. Нужно почистить снапшоты ZFS и старые логи.";
+        assert!(usable_revision(
+            draft,
+            "Диск заполнен на 91%, это много. Почисти снапшоты ZFS и старые логи."
+        ));
+        assert!(!usable_revision(draft, "Disk is full."));
+        assert!(!usable_revision(draft, ""));
+    }
+
+    #[test]
+    fn settings_round_trip() {
+        let dir = std::env::temp_dir().join(format!("ask-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(write_setting_in(&dir, "model", Some("qwen3.8-4b")));
+        assert!(write_setting_in(&dir, "reflect", Some("on")));
+        let settings = load_settings_from(&dir);
+        assert_eq!(settings.answer_model(), "qwen3.8-4b");
+        assert_eq!(settings.critic_model(), "qwen3.8-4b");
+        assert_eq!(settings.reflect, ReflectMode::On);
+        assert!(write_setting_in(&dir, "model", None));
+        assert_eq!(load_settings_from(&dir).model, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn model_listing_marks_the_current_one() {
+        let settings = Settings {
+            model: Some("qwen3.8-27b-vision".into()),
+            critic: None,
+            reflect: ReflectMode::Auto,
+        };
+        let text = format_models(&entries(), &settings);
+        assert!(text.contains("✅ qwen3.8-27b-vision"));
+        assert!(text.contains("алиасы: vision"));
+        assert!(text.contains("Рефлексия: auto"));
     }
 }
