@@ -17,6 +17,37 @@ use std::process::{Command, Stdio};
 
 pub const DEFAULT_CURL: &str = "/run/current-system/sw/bin/curl";
 
+/// Spawn a child, retrying a transient `ETXTBSY` ("Text file busy").
+///
+/// `exec` reports it when the program is open for writing somewhere. The tests
+/// do exactly that on purpose: one thread writes a sender fixture script while
+/// another forks a child, and the child keeps the inherited write descriptor
+/// until its own exec finishes — so the exec of the freshly written script loses
+/// that race roughly once in a few hundred runs. The condition is transient, so a
+/// bounded retry with a short backoff is enough; every other error is returned
+/// immediately, unchanged.
+pub fn spawn_retrying_text_busy(command: &mut Command) -> std::io::Result<std::process::Child> {
+    let mut delay = std::time::Duration::from_millis(1);
+    let mut attempt = 0;
+    loop {
+        match command.spawn() {
+            Ok(child) => return Ok(child),
+            Err(exc) if attempt < 5 && is_text_file_busy(&exc) => {
+                attempt += 1;
+                std::thread::sleep(delay);
+                delay *= 2;
+            }
+            Err(exc) => return Err(exc),
+        }
+    }
+}
+
+fn is_text_file_busy(exc: &std::io::Error) -> bool {
+    // ETXTBSY has a stable `ErrorKind` since Rust 1.83; the raw code keeps an
+    // older toolchain retrying too.
+    exc.kind() == std::io::ErrorKind::ExecutableFileBusy || exc.raw_os_error() == Some(26)
+}
+
 /// Curl config that carries only the URL.
 ///
 /// Quotes and backslashes are escaped for curl's config parser; the token
@@ -161,7 +192,7 @@ impl CurlPost<'_> {
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
-            let Ok(mut child) = command.spawn() else {
+            let Ok(mut child) = spawn_retrying_text_busy(&mut command) else {
                 return Err("cannot spawn curl".to_string());
             };
             if let Some(mut stdin) = child.stdin.take() {
@@ -192,7 +223,7 @@ fn run_with_timeout(mut command: Command, input: &str, timeout_seconds: u64) -> 
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_seconds);
-    let Ok(mut child) = command.spawn() else {
+    let Ok(mut child) = spawn_retrying_text_busy(&mut command) else {
         return false;
     };
     let write_result = match child.stdin.take() {

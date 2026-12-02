@@ -268,11 +268,9 @@ fn send_alert(text: &str) -> bool {
 }
 
 fn deliver_alert(sender: &str, text: &str) -> bool {
-    let mut child = match Command::new(sender)
-        .arg("--stdin")
-        .stdin(Stdio::piped())
-        .spawn()
-    {
+    let mut command = Command::new(sender);
+    command.arg("--stdin").stdin(Stdio::piped());
+    let mut child = match shared::spawn_retrying_text_busy(&mut command) {
         Ok(child) => child,
         Err(exc) => {
             eprintln!("crashloop: sender error: {exc}");
