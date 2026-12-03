@@ -29,6 +29,9 @@
 //!   PILL_BOT_HERDR_BIN, PILL_BOT_HERDR_SOCKET, PILL_BOT_HERDR_USER,
 //!   PILL_BOT_HERDR_TIMEOUT_MS  Herdr farm control (see `herdr.rs`)
 //!   PILL_BOT_CURL, PILL_BOT_PROXY, PILL_BOT_API_BASE
+//!   PILL_BOT_CALLBACK_DATA/HOOK/REPLY  owner-only callback action: matching
+//!                              callback data runs HOOK through `sh -c` and sends
+//!                              REPLY; unset DATA or HOOK disables it
 //!   PILL_BOT_ONCE=1            process one poll batch and exit (tests)
 //!   PILL_BOT_SLEEP             pause between iterations, seconds (default 5)
 //!   PILL_BOT_IDLE_TIMEOUT      getUpdates long-poll timeout (default 25)
@@ -82,6 +85,28 @@ fn once_mode() -> bool {
 
 fn sleep_seconds() -> u64 {
     env_or("PILL_BOT_SLEEP", "5").trim().parse().unwrap_or(5)
+}
+
+/// The configured callback action for `data`, if the env hook is enabled.
+fn callback_action(data: &str) -> Option<(String, String)> {
+    callback_action_for(
+        data,
+        &env_or("PILL_BOT_CALLBACK_DATA", ""),
+        &env_or("PILL_BOT_CALLBACK_HOOK", ""),
+        &env_or("PILL_BOT_CALLBACK_REPLY", ""),
+    )
+}
+
+fn callback_action_for(
+    data: &str,
+    expected: &str,
+    hook: &str,
+    reply: &str,
+) -> Option<(String, String)> {
+    if expected.is_empty() || hook.is_empty() || data != expected {
+        return None;
+    }
+    Some((hook.to_string(), reply.to_string()))
 }
 
 fn read_secret(path: &Path) -> Option<String> {
@@ -590,6 +615,16 @@ fn handle_update(update: &Value, api: &Api, chat_id: &str, today: &str, once: bo
         _ => String::new(),
     };
     let _ = api.call("answerCallbackQuery", &[("callback_query_id", query_id)]);
+    if let Some((hook, reply)) = callback_action(&data_field) {
+        let _ = Command::new("/bin/sh").arg("-c").arg(&hook).status();
+        if !reply.is_empty() {
+            let _ = api.call(
+                "sendMessage",
+                &[("chat_id", cb_chat_id.clone()), ("text", reply)],
+            );
+        }
+        return;
+    }
     if data_field != "pill_taken" {
         return;
     }
@@ -749,6 +784,17 @@ mod tests {
         remove_panel_ics(&ics, "2026-11-02");
         assert!(!ics.join("pill-2026-11-02.ics").exists());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn callback_action_requires_data_and_hook() {
+        assert_eq!(
+            callback_action_for("rollout:disable", "rollout:disable", "stop-timer", "done"),
+            Some(("stop-timer".to_string(), "done".to_string()))
+        );
+        assert!(callback_action_for("rollout:disable", "", "stop-timer", "done").is_none());
+        assert!(callback_action_for("rollout:disable", "rollout:disable", "", "done").is_none());
+        assert!(callback_action_for("other", "rollout:disable", "stop-timer", "done").is_none());
     }
 
     #[test]

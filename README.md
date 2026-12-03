@@ -47,6 +47,10 @@ the grouping. Tests drive the same surface: `PILL_BOT_ONCE=1`,
 `CRASHLOOP_NOW`, `ZFS_WATCH_NOW` and `TELEGRAM_REMINDER_TODAY` replace the clock
 and the poll loop.
 
+Owner-only inline-button callbacks can trigger one host action without a code patch:
+`PILL_BOT_CALLBACK_DATA` selects the callback data, `PILL_BOT_CALLBACK_HOOK` is the
+`sh -c` command, and `PILL_BOT_CALLBACK_REPLY` is the message sent back.
+
 Outside the Bot API itself, the binaries shell out to what the host provides:
 `curl`, `khal`, `zpool`, `nvme`, `systemctl`, and — for the assistant bot —
 `hyprctl`/`grim`, `nb`/`zk`/`rg`, `runuser` and `herdr`.
